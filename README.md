@@ -60,12 +60,47 @@ These are not 6 separate apps — they are **6 automatic steps** inside Nivaran:
 
 ---
 
-## How to Run Locally (2 Minutes)
+## How to Run From Scratch (Zero Setup, 2 Minutes)
 
-**No `pip install` needed!** Works with plain Python 3.10+.
+**No `pip install` needed!** Works with plain **Python 3.10+**.
 
-### Step 1: Start the app
-- **Windows:** Double-click **`Start.bat`**, or run in terminal:
+### Step 1: Check Python is installed
+```powershell
+py -3 --version
+```
+*(If Python is not installed, download Python 3.10+ from [python.org](https://www.python.org/downloads/) and tick **"Add python.exe to PATH"**.)*
+
+### Step 2: Clone this repo from GitHub
+```powershell
+git clone https://github.com/Onkarnagargoje/Nivaran.git
+cd Nivaran
+```
+
+### Step 3 *(Optional)*: Add Gemini AI & Langfuse keys
+If you want AI summaries for unseen complaints and live Langfuse tracing, copy `.env.example` to `.env`:
+
+- **Windows (PowerShell):**
+  ```powershell
+  Copy-Item .env.example .env
+  ```
+- **macOS / Linux:**
+  ```bash
+  cp .env.example .env
+  ```
+Then open `.env` and fill in your keys (never share or push `.env` to GitHub!):
+```env
+GEMINI_API_KEY=your_gemini_key_here
+LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
+LLM_MODEL=gemini-3.5-flash-lite
+
+LANGFUSE_BASE_URL=https://cloud.langfuse.com
+LANGFUSE_PUBLIC_KEY=your_project_id_or_public_key
+LANGFUSE_SECRET_KEY=your_secret_key
+```
+*(If you skip Step 3, the app still runs 100% offline using the local engine!)*
+
+### Step 4: Start the app
+- **Windows:** Double-click **`Start.bat`**, or run:
   ```powershell
   py -3 app.py
   ```
@@ -74,29 +109,22 @@ These are not 6 separate apps — they are **6 automatic steps** inside Nivaran:
   python3 app.py
   ```
 - Open **`http://127.0.0.1:8765`** in your browser.
-- **Officer desk & Traces PIN:** **`4826`** *(change with `OFFICER_PIN` env var)*.
+- **Officer desk & Traces PIN:** **`4826`** *(override with `OFFICER_PIN` in `.env`)*.
 
-### Step 2 *(Optional)*: Turn on Gemini AI & Langfuse
-1. Copy `.env.example` to a new file named **`.env`**.
-2. Fill in your keys (never share or push `.env` to GitHub!):
-   ```env
-   GEMINI_API_KEY=your_gemini_key_here
-   LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
-   LLM_MODEL=gemini-3.5-flash-lite
+### Step 5 *(Optional)*: Trace viewers (in separate terminals)
+Keep `app.py` running, open a **new terminal** inside `Nivaran`, and run:
+- **Local read-only trace viewer** (`http://127.0.0.1:8766`):
+  ```powershell
+  py -3 judge.py
+  ```
+- **Live Langfuse Cloud v4 export** (requires Langfuse keys in `.env`):
+  ```powershell
+  py -3 trace_export.py
+  ```
 
-   LANGFUSE_BASE_URL=https://cloud.langfuse.com
-   LANGFUSE_PUBLIC_KEY=your_project_id_or_public_key
-   LANGFUSE_SECRET_KEY=your_secret_key
-   ```
-3. Restart `app.py`.
-4. To stream live traces to Langfuse, open a **second terminal** and run:
-   ```powershell
-   py -3 trace_export.py
-   ```
-5. To open the **local read-only trace viewer** (`http://127.0.0.1:8766`), run:
-   ```powershell
-   py -3 judge.py
-   ```
+### Step 6: Stop or reset
+- Press **`Ctrl + C`** in the terminal to stop the server.
+- To start with a fresh empty ticket database before a demo, stop `app.py`, delete `local.sqlite`, and start `app.py` again (it auto-recreates the database from `data/` CSVs).
 
 > **मराठीत वापरण्यासाठी:** **Report** वर **मराठी** भाषा निवडा → तालुक्याचं नाव आणि समस्या लिहा किंवा बोला → **तपशील तपासा** → **तक्रार पाठवा**. दिलेला क्रमांक (`NV-...`) आणि गुप्त कोड जपून ठेवा आणि **Track** वरून स्थिती पहा.
 
