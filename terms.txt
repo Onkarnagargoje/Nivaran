@@ -1,0 +1,30 @@
+C001 pothole|damaged road|broken road|खड्ड|गड्ढ|रस्ता खराब|khadde|khadda|sadak
+C002 footpath|sidewalk|फुटपाथ|पदपथ
+C003 pipeline|pipe leak|water leak|burst pipe|गळती|पाइप|पाईप|पाइपलाइन
+C004 water supply|no water|water shortage|पाणी येत नाही|पाणी नाही|पानी नहीं|पानी नही|pani nahi|paani nahi|पाणीपुरवठा
+C005 dirty water|water quality|contaminated|गढूळ|दूषित|गंदा पानी|पिवळे पाणी
+C006 garbage|waste collection|trash|कचरा|कूड़ा|kachra|घंटागाडी
+C007 dump|litter|कचऱ्याचा ढीग|कूड़े का ढेर
+C008 drain|sewer|गटार|नाली|नाला|नाले
+C009 streetlight|street light|street lamp|lamp post|पथदिव|दिवे बंद|स्ट्रीट लाइट|बत्ती|दिवा बंद
+C010 exposed wire|live wire|electric shock|sparking|बिजली का तार|करंट|उघडी तार|वीज तार|खुला तार|तार तुट
+C011 health centre|clinic|phc|hospital|आरोग्य केंद्र|अस्पताल|रुग्णालय
+C012 sanitation|public toilet|शौचालय|स्वच्छता
+C013 certificate|दाखला|प्रमाणपत्र|प्रमाण पत्र
+C014 land record|7/12|सातबारा|जमीन|खसरा
+C015 panchayat|पंचायत
+C016 public park|garden|उद्यान|बगीचा|बाग
+C017 harass|stalk|molest|women safety|woman unsafe|eve teasing|छेड|छेड़|महिला|महिलां|पीछा|विनयभंग|बलात्कार|rape|chhed
+C018 child|minor girl|minor boy|बच्च|बालक|बाल सुरक्षा|लहान मुल|अल्पवयीन
+C019 welfare|pension|scheme|योजना|पेन्शन|पेंशन
+C020 school|शाळ|स्कूल|विद्यालय
+C021 bus stop|bus shelter|bus stand|बस थांब|बस स्ट|बस स्थानक
+C022 agricultural|farm advice|शेती|कृषी|किसान
+C023 canal|irrigation|सिंचन|कालवा|नहर
+C024 veterinary|livestock|पशु|जनावर
+C025 ration|रेशन|राशन
+C026 threat|attack|violence|assault|unsafe|danger|धमक|हल्ला|हमला|मारहाण|हिंसा|खतरा|धोका|dhamki
+C027 flood|storm|पूर आला|बाढ़|वादळ|पाणी साच
+C028 wrong department|misrouted|चुकीच्या विभाग|गलत विभाग
+C029 unresolved|recurring|वारंवार|बार बार
+C030 confidential|private medical|medical privacy|गोपनीय|खाजगी वैद्यकीय
