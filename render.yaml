@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: nivaran-hackfusion
+    runtime: python
+    plan: free
+    buildCommand: echo "No build step required"
+    startCommand: python3 app.py
+    healthCheckPath: /
+    envVars:
+      - key: NO_BROWSER
+        value: "1"
+      - key: OFFICER_PIN
+        value: "4826"
+      - key: LLM_BASE_URL
+        value: https://generativelanguage.googleapis.com/v1beta/openai
+      - key: LLM_MODEL
+        value: gemini-3.5-flash-lite
+      - key: LANGFUSE_BASE_URL
+        value: https://cloud.langfuse.com
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: LANGFUSE_PUBLIC_KEY
+        sync: false
+      - key: LANGFUSE_SECRET_KEY
+        sync: false

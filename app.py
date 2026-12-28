@@ -682,6 +682,14 @@ class Handler(BaseHTTPRequestHandler):
                 code=400,
             )
 
+    def do_HEAD(self):
+        if self.path == "/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+        else:
+            self.send_error(404)
+
     def do_POST(self):
         try:
             n = int(self.headers.get("Content-Length", 0))
@@ -707,10 +715,39 @@ class Handler(BaseHTTPRequestHandler):
             )
 
 
+def _trace_bg():
+    root = (
+        os.getenv("LANGFUSE_HOST") or os.getenv("LANGFUSE_BASE_URL") or ""
+    ).rstrip("/")
+    pk = os.getenv("LANGFUSE_PUBLIC_KEY", "").strip()
+    sk = os.getenv("LANGFUSE_SECRET_KEY", "").strip()
+    if not (root.startswith("https://") and pk and sk):
+        return
+    try:
+        import trace_export
+    except Exception:
+        return
+    while True:
+        time.sleep(10)
+        try:
+            with connect() as db:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS exported(seq INTEGER PRIMARY KEY)"
+                )
+                trace_export.export_once(db, root, pk, sk, limit=50)
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
-    server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
+    port = int(os.getenv("PORT", "8765"))
+    host = os.getenv("HOST", "0.0.0.0" if os.getenv("PORT") else "127.0.0.1")
+    server = ThreadingHTTPServer((host, port), Handler)
     threading.Thread(target=watch, daemon=True).start()
-    print("Nivaran http://127.0.0.1:8765")
-    if not os.getenv("NO_BROWSER"):
-        webbrowser.open("http://127.0.0.1:8765")
+    if os.getenv("PORT"):
+        threading.Thread(target=_trace_bg, daemon=True).start()
+    url = f"http://{host}:{port}"
+    print(f"Nivaran {url}", flush=True)
+    if not os.getenv("NO_BROWSER") and not os.getenv("PORT"):
+        webbrowser.open(url)
     server.serve_forever()
