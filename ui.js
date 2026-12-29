@@ -377,8 +377,41 @@ async function signInUser(n) {
   if (n === 2) desk();
   else logs();
 }
+function entryScreen() {
+  page(
+    -1,
+    `<div class="hero row"><div><div class="eyebrow">NANDED DISTRICT &nbsp; / &nbsp; GRIEVANCE REDRESSAL PORTAL</div><h1>Welcome to Nivaran</h1><p>Choose how you want to continue — Citizen reporting or Officer / Admin sign in.</p></div><select class="compact" aria-label="Language" onchange="localeIndex=+this.value;entryScreen()">${opts([0, 1, 2], localeIndex, (i) => ["English", "मराठी", "हिन्दी"][i])}</select></div>
+    <div class="grid" style="grid-template-columns:1fr 1fr">
+      <section class="card">
+        <div class="eyebrow">CITIZEN PORTAL</div>
+        <h2>${t("Report or track an issue", "तक्रार नोंदवा किंवा स्थिती पहा", "शिकायत दर्ज करें या स्थिति देखें")}</h2>
+        <p>${t("No account needed. Submit in English, Marathi, Hindi or Hinglish (text or voice) and track privately with your code.", "खात्याची गरज नाही. मराठी, हिंदी, इंग्रजीमध्ये तक्रार नोंदवा आणि गुप्त कोडने स्थिती पहा.", "खाते की आवश्यकता नहीं। मराठी, हिंदी, अंग्रेज़ी में शिकायत दर्ज करें और निजी कोड से स्थिति देखें।")}</p>
+        <div class="steps">
+          <button class="primary" onclick="home()">${t("Continue as Citizen →", "नागरिक म्हणून पुढे जा →", "नागरिक के रूप में जारी रखें →")}</button>
+          <button onclick="track()">${t("Track a case", "तक्रारीची स्थिती", "शिकायत की स्थिति")}</button>
+        </div>
+        <div class="flag-row">${tag(cfg.towns.length + " Talukas")} ${tag(Object.keys(cfg.deps).length + " Departments")} ${tag("Policy " + (cfg.policy_version || "V1"))}</div>
+      </section>
+      <section class="card">
+        <div class="eyebrow">OFFICER & ADMIN SIGN IN</div>
+        <h2>Department desk login</h2>
+        <form onsubmit="event.preventDefault();signInUser(2)">
+          <label>Username<input id="loginUser" placeholder="officer / supervisor / senior / admin" required></label>
+          <label>Password<input type="password" id="loginPass" placeholder="Password" required></label>
+          <button class="primary">Sign in to desk</button>
+        </form>
+        <details style="margin-top:14px"><summary>Quick local demo PIN</summary>
+          <form onsubmit="event.preventDefault();pin=$('loginCode').value;sessionToken='';currentUser={name:'Demo Admin (PIN)',role:'admin'};desk()">
+            <label>Demo PIN<input type="password" id="loginCode" required></label>
+            <button>Unlock with PIN</button>
+          </form>
+        </details>
+      </section>
+    </div>`,
+  );
+}
 function tools() {
-  return "<button onclick=\"pin='';sessionToken='';currentUser=null;credentials=null;home()\">Sign out</button>";
+  return "<button onclick=\"pin='';sessionToken='';currentUser=null;credentials=null;entryScreen()\">Sign out</button>";
 }
 let deskTab = "queue",
   stats = null,
@@ -647,5 +680,5 @@ async function logs(path = "audit", id = "") {
 }
 api("config").then((c) => {
   cfg = c;
-  home();
+  entryScreen();
 });
