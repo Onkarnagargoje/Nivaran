@@ -364,3 +364,19 @@ select:focus {
   text-transform: uppercase;
   letter-spacing: 0.5px;
 }
+@media print {
+  header,
+  footer,
+  .no-print,
+  #toast {
+    display: none !important;
+  }
+  body {
+    background: white;
+  }
+  .card {
+    box-shadow: none;
+    border: 1px solid #ccc;
+    margin: 0;
+  }
+}

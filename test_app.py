@@ -185,3 +185,30 @@ class Flow(unittest.TestCase):
         self.assertEqual(tr2["esc_owner"], "Senior Officer")
         self.assertGreaterEqual(len(tr2["esc_history"]), 2)
         self.call("clock/reset", True)
+
+    def test_auth_rbac_and_export(self):
+        # Seeded admin login works and issues signed token
+        res = app.api(self.db, "auth/login", {"username": "admin", "password": "Admin@2026"}, "")
+        self.assertEqual(res["role"], "admin")
+        me = app.api(self.db, "auth/me", {}, "", res["token"])
+        self.assertEqual(me["user"]["sub"], "admin")
+        # Admin can list users without password hashes
+        users = app.api(self.db, "users", {}, "", res["token"])
+        self.assertTrue(len(users) >= 4)
+        self.assertFalse(any("password_hash" in u for u in users))
+        # Duty officer CANNOT list admin users
+        off = app.api(self.db, "auth/login", {"username": "officer", "password": "Nivaran@2026"}, "")
+        with self.assertRaises(ValueError):
+            app.api(self.db, "users", {}, "", off["token"])
+        # Wrong password rejected
+        with self.assertRaises(ValueError):
+            app.api(self.db, "auth/login", {"username": "admin", "password": "wrong"}, "")
+        # Privacy-safe CSV/JSON export strips protected raw text
+        self.submit("Sensitive secret harassment incident", "C017", "Nanded")
+        body_csv, mime_csv = app.export_cases_payload(self.db, "csv")
+        self.assertEqual(mime_csv, "text/csv")
+        self.assertNotIn("sensitive secret", body_csv.decode("utf-8").lower())
+        self.assertIn("withheld (protected)", body_csv.decode("utf-8").lower())
+        body_json, mime_json = app.export_cases_payload(self.db, "json")
+        self.assertEqual(mime_json, "application/json")
+        self.assertNotIn("sensitive secret", body_json.decode("utf-8").lower())

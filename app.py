@@ -1,6 +1,6 @@
 """Nivaran local demonstrator. Python 3.10+, no required packages."""
 
-import csv, json, os, secrets, sqlite3, threading, webbrowser, time
+import csv, io, json, os, secrets, sqlite3, threading, webbrowser, time
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -8,6 +8,7 @@ from urllib.parse import urlparse, parse_qs
 from engine import Engine, dot
 import llm
 import extensions as ext
+import auth
 
 os.chdir(Path(__file__).resolve().parent)
 llm.load_dotenv(".env")
@@ -17,6 +18,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 _CLOCK_OFFSET_HOURS = 0.0
 SCHEMA_ADDITIONS = {}
 POLICY_VERSION = "V1"
+LIMITER = auth.RateLimiter(max_requests=int(os.getenv("RATE_LIMIT_PER_MIN", "180")), window_seconds=60)
 
 
 def now():
@@ -31,6 +33,8 @@ def check(ok, msg="Invalid request"):
 def connect():
     db = sqlite3.connect(DB, timeout=10)
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA busy_timeout=10000")
     return db
 
 
@@ -77,6 +81,7 @@ with connect() as db:
     CREATE TABLE IF NOT EXISTS idempotency_keys(client_key TEXT PRIMARY KEY, grievance_id TEXT, secret TEXT, created TEXT);
     CREATE TABLE IF NOT EXISTS sim_state(key TEXT PRIMARY KEY, val TEXT);
     """)
+    auth.init_users_table(db)
     cols = {r[1] for r in db.execute("PRAGMA table_info(events)").fetchall()}
     if "policy_rule" not in cols:
         db.execute("ALTER TABLE events ADD COLUMN policy_rule TEXT DEFAULT ''")
@@ -760,9 +765,98 @@ def run_silent_reminders(db, remind_after_hours=24):
     return dict(ok=True, reminded=reminded, flagged_urgent=flagged)
 
 
-def api(db, path, p, pin):
+def resolve_actor(pin="", bearer=""):
+    """Return authenticated user dict {sub, role, name, dept} or None."""
+    if bearer:
+        u = auth.verify_token(bearer)
+        if u:
+            return u
+    if (
+        not os.getenv("DISABLE_LEGACY_PIN")
+        and pin
+        and PIN
+        and secrets.compare_digest(pin.encode(), PIN.encode())
+    ):
+        return {"sub": "demo-pin", "role": "admin", "name": "Demo Admin (PIN)", "dept": ""}
+    return None
+
+
+def export_cases_payload(db, fmt="json"):
+    """Privacy-safe analytics export (strips raw protected descriptions)."""
+    rows = []
+    for x in allcases(db):
+        rows.append(
+            dict(
+                id=x["id"],
+                created=x.get("created", ""),
+                due=x.get("due", ""),
+                taluka=x.get("town", ""),
+                category_id=x.get("category", ""),
+                category=cats.get(x.get("category", ""), {}).get("subcategory", ""),
+                department_id=x.get("dept", ""),
+                status=x.get("status", ""),
+                priority=x.get("priority", ""),
+                sla_days=x.get("sla", ""),
+                confidence=x.get("confidence", ""),
+                protected=bool(x.get("protected")),
+                policy_version=x.get("policy_version", "V1"),
+                escalation_owner=x.get("esc_owner", "Duty Officer"),
+                alert=x.get("alert", ""),
+                group_id=x.get("group", ""),
+                work_order_id=x.get("work_order_id", ""),
+                reminders_sent=x.get("reminders_sent", 0),
+                description="Withheld (protected)" if x.get("protected") else x.get("description", ""),
+            )
+        )
+    if fmt == "csv":
+        buf = io.StringIO()
+        fields = list(rows[0].keys()) if rows else [
+            "id", "created", "due", "taluka", "category_id", "category", "department_id",
+            "status", "priority", "sla_days", "confidence", "protected", "policy_version",
+            "escalation_owner", "alert", "group_id", "work_order_id", "reminders_sent", "description",
+        ]
+        w = csv.DictWriter(buf, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
+        return buf.getvalue().encode("utf-8"), "text/csv"
+    return json.dumps(rows, indent=2).encode("utf-8"), "application/json"
+
+
+def api(db, path, p, pin, bearer=""):
     global _CLOCK_OFFSET_HOURS
-    officer = secrets.compare_digest(pin.encode(), PIN.encode()) and bool(PIN)
+    user = resolve_actor(pin, bearer)
+    officer = user is not None
+    if path == "auth/login":
+        username = str(p.get("username", "")).strip().lower()
+        password = str(p.get("password", ""))
+        row = db.execute(
+            "SELECT username, password_hash, role, full_name, department_id, active FROM users WHERE username=?",
+            (username,),
+        ).fetchone()
+        check(
+            row is not None and row["active"] == 1 and auth.verify_password(password, row["password_hash"]),
+            "Invalid username or password.",
+        )
+        token = auth.issue_token(row["username"], row["role"], row["full_name"], row["department_id"])
+        return dict(
+            token=token,
+            username=row["username"],
+            role=row["role"],
+            full_name=row["full_name"],
+            department_id=row["department_id"],
+            expires_in=auth.SESSION_TTL_SECONDS,
+        )
+    if path == "auth/me":
+        check(officer, "Authentication required.")
+        return dict(user=user)
+    if path == "users":
+        check(auth.has_role(user, "admin"), "Admin access required.")
+        return [
+            dict(r)
+            for r in db.execute(
+                "SELECT username, role, full_name, department_id, active, created_at FROM users ORDER BY username"
+            ).fetchall()
+        ]
     if path == "config":
         return dict(
             cats=cats,
@@ -1088,21 +1182,52 @@ def api(db, path, p, pin):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, body, mime="application/json", code=200):
+    def reply(self, body, mime="application/json", code=200, extra_headers=None):
         self.send_response(code)
         self.send_header("Content-Type", mime + "; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "microphone=(self)")
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                self.send_header(hk, hv)
         self.end_headers()
         self.wfile.write(body)
 
+    def _bearer(self):
+        h = self.headers.get("Authorization", "")
+        return h[7:].strip() if h.startswith("Bearer ") else ""
+
+    def current_user(self):
+        return resolve_actor(self.headers.get("X-Pin", ""), self._bearer())
+
     def is_officer(self):
-        pin = self.headers.get("X-Pin", "")
-        return secrets.compare_digest(pin.encode(), PIN.encode()) and bool(PIN)
+        return self.current_user() is not None
+
+    def _rate_ok(self):
+        ip = self.client_address[0] if self.client_address else "unknown"
+        if not LIMITER.allow(ip):
+            self.reply(json.dumps({"error": "Too many requests. Please wait a minute."}).encode(), code=429)
+            return False
+        return True
 
     def do_GET(self):
         parsed = urlparse(self.path)
         route = parsed.path
+        if route == "/healthz":
+            return self.reply(
+                json.dumps(
+                    dict(
+                        status="ok",
+                        service="nivaran",
+                        policy_version=POLICY_VERSION,
+                        llm_enabled=llm.configured(),
+                        time=now().isoformat(timespec="seconds"),
+                    )
+                ).encode()
+            )
         files = {
             "/": ("index.html", "text/html"),
             "/ui.js": ("ui.js", "text/javascript"),
@@ -1111,7 +1236,33 @@ class Handler(BaseHTTPRequestHandler):
         if route in files:
             f, m = files[route]
             return self.reply(Path(f).read_bytes(), m)
+        if not self._rate_ok():
+            return
         try:
+            if route == "/api/export":
+                u = self.current_user()
+                check(auth.has_role(u, "supervisor"), "Supervisor or Admin access required.")
+                qs = parse_qs(parsed.query)
+                fmt = (qs.get("format", ["csv"])[0] or "csv").lower()
+                check(fmt in ("csv", "json"), "Use format=csv or format=json.")
+                with connect() as db:
+                    body, mime = export_cases_payload(db, fmt)
+                return self.reply(
+                    body,
+                    mime,
+                    extra_headers={"Content-Disposition": f'attachment; filename="nivaran_report.{fmt}"'},
+                )
+            if route == "/api/users":
+                u = self.current_user()
+                check(auth.has_role(u, "admin"), "Admin access required.")
+                with connect() as db:
+                    rows = [
+                        dict(r)
+                        for r in db.execute(
+                            "SELECT username, role, full_name, department_id, active, created_at FROM users ORDER BY username"
+                        ).fetchall()
+                    ]
+                return self.reply(json.dumps(rows).encode())
             if route == "/api/categories":
                 return self.reply(json.dumps(list(cats.values())).encode())
             if route == "/api/departments":
@@ -1257,6 +1408,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        if not self._rate_ok():
+            return
         try:
             n = int(self.headers.get("Content-Length", 0))
             max_body = 2_500_000 if self.path.startswith("/api/evidence") else 16000
@@ -1271,6 +1424,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.path.removeprefix("/api/"),
                     p,
                     self.headers.get("X-Pin", ""),
+                    self._bearer(),
                 )
             self.reply(json.dumps(result).encode())
         except (ValueError, KeyError, AttributeError, TypeError) as e:

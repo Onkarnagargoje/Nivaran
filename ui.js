@@ -9,6 +9,8 @@ const esc = (s) =>
     .replaceAll("'", "&#39;");
 let cfg,
   pin = "",
+  sessionToken = "",
+  currentUser = null,
   localeIndex = 0,
   queue = [],
   timer,
@@ -31,18 +33,47 @@ function warn(s) {
   notice = setTimeout(() => ($("toast").hidden = true), 4500);
 }
 async function api(path, data = {}, auth = false) {
+  const hdr = { "Content-Type": "application/json" };
+  if (auth) {
+    if (sessionToken) hdr["Authorization"] = "Bearer " + sessionToken;
+    else if (pin) hdr["X-Pin"] = pin;
+  }
   const r = await fetch("/api/" + path, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Pin": auth ? pin : "" },
+    headers: hdr,
     body: JSON.stringify(data),
   });
   const v = await r.json();
   if (!r.ok) {
-    if (auth && v.error.includes("PIN")) pin = "";
+    if (auth && /PIN|Authentication|session/i.test(v.error || "")) {
+      pin = "";
+      sessionToken = "";
+      currentUser = null;
+    }
     warn(v.error);
     throw Error(v.error);
   }
   return v;
+}
+function isSignedIn() {
+  return Boolean(sessionToken || pin);
+}
+async function downloadExport(fmt) {
+  const hdr = {};
+  if (sessionToken) hdr["Authorization"] = "Bearer " + sessionToken;
+  else if (pin) hdr["X-Pin"] = pin;
+  const r = await fetch("/api/export?format=" + fmt, { headers: hdr });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({ error: "Export failed" }));
+    return warn(e.error || "Export failed");
+  }
+  const blob = await r.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "nivaran_report." + fmt;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 function page(n, html) {
   clearInterval(timer);
@@ -296,7 +327,7 @@ async function showTrack() {
    )
    .join(
      "",
-   )}<div class="row"><button onclick="home()">New report</button><button onclick="track()">Another case</button></div></section>`,
+   )}<div class="row no-print"><button onclick="window.print()">${t("Print receipt", "पावती प्रिंट करा", "रसीद प्रिंट करें")}</button><button onclick="home()">New report</button><button onclick="track()">Another case</button></div></section>`,
   );
   timer = setInterval(async () => {
     const y = await api("track", credentials);
@@ -319,11 +350,35 @@ async function feedback(action) {
 function login(n) {
   page(
     n,
-    `<section class="card narrow"><h2>Officer access</h2><form onsubmit="event.preventDefault();pin=$('loginCode').value;${n === 2 ? "desk" : "logs"}()"><label>Local officer PIN<input type="password" id="loginCode" required></label><button class="primary">Unlock</button></form></section>`,
+    `<section class="card narrow"><h2>Officer & Admin sign in</h2>
+    <p><small>Sign in with your role-based account (RBAC) or use the local demo PIN below.</small></p>
+    <form onsubmit="event.preventDefault();signInUser(${n})">
+      <label>Username<input id="loginUser" placeholder="officer / supervisor / senior / admin" required></label>
+      <label>Password<input type="password" id="loginPass" placeholder="Password" required></label>
+      <button class="primary">Sign in</button>
+    </form>
+    <details style="margin-top:16px"><summary>Quick local demo PIN</summary>
+      <form onsubmit="event.preventDefault();pin=$('loginCode').value;sessionToken='';currentUser={name:'Demo Admin (PIN)',role:'admin'};${n === 2 ? "desk" : "logs"}()">
+        <label>Demo PIN<input type="password" id="loginCode" required></label>
+        <button>Unlock with PIN</button>
+      </form>
+    </details></section>`,
   );
 }
+async function signInUser(n) {
+  const res = await api("auth/login", {
+    username: $("loginUser").value.trim(),
+    password: $("loginPass").value,
+  });
+  sessionToken = res.token;
+  pin = "";
+  currentUser = { name: res.full_name, role: res.role, username: res.username };
+  warn("Signed in as " + res.full_name + " (" + res.role + ")");
+  if (n === 2) desk();
+  else logs();
+}
 function tools() {
-  return "<button onclick=\"pin='';credentials=null;home()\">Lock desk</button>";
+  return "<button onclick=\"pin='';sessionToken='';currentUser=null;credentials=null;home()\">Sign out</button>";
 }
 let deskTab = "queue",
   stats = null,
@@ -333,7 +388,7 @@ let deskTab = "queue",
   policyInfo = null,
   hotspotsData = null;
 async function desk(id, tab = deskTab) {
-  if (!pin) return login(2);
+  if (!isSignedIn()) return login(2);
   deskTab = tab;
   try {
     [queue, stats, workOrders, cfg, policyInfo, tasksList, evList] = await Promise.all([
@@ -425,7 +480,7 @@ async function desk(id, tab = deskTab) {
   }
   page(
     2,
-    `<div class="hero row"><div><div class="eyebrow">OFFICER DESK &nbsp; / &nbsp; NANDED</div><h1>${deskTab === "queue" ? "Case queue" : deskTab === "workorders" ? "Work orders" : deskTab === "history" ? "Case memory" : "Departments"}</h1></div><div class="steps"><button onclick="desk()">Refresh</button><button onclick="logs('outbox')">Dispatch log</button>${tools()}</div></div>
+    `<div class="hero row"><div><div class="eyebrow">OFFICER DESK &nbsp; / &nbsp; NANDED ${currentUser ? "· " + esc(currentUser.name) + " (" + esc(currentUser.role) + ")" : ""}</div><h1>${deskTab === "queue" ? "Case queue" : deskTab === "workorders" ? "Work orders" : deskTab === "history" ? "Case memory" : deskTab === "tasks" ? "Tasks & dependencies" : deskTab === "evidence" ? "Field verification" : deskTab === "hotspots" ? "Hotspots" : deskTab === "policy" ? "Policy & clock" : "Departments"}</h1></div><div class="steps"><button onclick="desk()">Refresh</button><button onclick="downloadExport('csv')">Export CSV</button><button onclick="downloadExport('json')">Export JSON</button><button onclick="logs('outbox')">Dispatch log</button>${tools()}</div></div>
     ${kpiHtml}${tabsHtml}${body}`,
   );
   if (deskTab === "queue") list(id);
@@ -570,7 +625,7 @@ async function act(action) {
   desk(current);
 }
 async function logs(path = "audit", id = "") {
-  if (!pin) return login(3);
+  if (!isSignedIn()) return login(3);
   let rows;
   try {
     rows = await api(path, {}, true);
