@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from html import escape
 import sqlite3, os
 from pathlib import Path
+from extensions import redact_pii
 
 os.chdir(Path(__file__).resolve().parent)
 
@@ -42,7 +43,7 @@ class Viewer(BaseHTTPRequestHandler):
             if policy_rule:
                 cls = "chip warn" if ("Protected" in policy_rule or "Uncertain" in policy_rule) else "chip"
                 rule_badge = f'<span class="{cls}">{escape(policy_rule)}</span>'
-            html += f'<article><small>{escape(ref)} · {escape(stamp)} · {escape(actor)} · {escape(model)} {str(confidence)+"%" if confidence is not None else ""}</small>{rule_badge}<br><b>{escape(tool)}</b><br>{escape(reason)}</article>'
+            html += f'<article><small>{escape(ref)} · {escape(stamp)} · {escape(actor)} · {escape(model)} {str(confidence)+"%" if confidence is not None else ""}</small>{rule_badge}<br><b>{escape(tool)}</b><br>{escape(redact_pii(reason))}</article>'
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")

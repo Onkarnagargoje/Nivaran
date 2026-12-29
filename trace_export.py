@@ -14,6 +14,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from extensions import redact_pii
 
 os.chdir(Path(__file__).resolve().parent)
 try:
@@ -57,7 +58,7 @@ def batch(rows):
         attrs = [
             _attr("langfuse.trace.name", "Nivaran " + ref),
             _attr("langfuse.observation.type", "span"),
-            _attr("langfuse.observation.output", r["reasoning"]),
+            _attr("langfuse.observation.output", redact_pii(r["reasoning"])),
             _attr("nivaran.ref", ref),
             _attr("nivaran.actor", r["actor"]),
             _attr("nivaran.model", r["model"]),

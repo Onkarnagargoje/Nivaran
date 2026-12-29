@@ -7,16 +7,20 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 from engine import Engine, dot
 import llm
+import extensions as ext
 
 os.chdir(Path(__file__).resolve().parent)
 llm.load_dotenv(".env")
 DB = os.getenv("NIVARAN_DB", "local.sqlite")
 PIN = os.getenv("OFFICER_PIN", "4826")
 IST = timezone(timedelta(hours=5, minutes=30))
+_CLOCK_OFFSET_HOURS = 0.0
+SCHEMA_ADDITIONS = {}
+POLICY_VERSION = "V1"
 
 
 def now():
-    return datetime.now(IST)
+    return datetime.now(IST) + timedelta(hours=_CLOCK_OFFSET_HOURS)
 
 
 def check(ok, msg="Invalid request"):
@@ -64,10 +68,36 @@ with connect() as db:
     CREATE TABLE IF NOT EXISTS outbox(ref TEXT, timestamp TEXT, channel TEXT, message TEXT);
     CREATE TABLE IF NOT EXISTS work_orders(wo_id TEXT PRIMARY KEY, grievance_id TEXT, department_id TEXT,
       assignee TEXT, status TEXT, created TEXT, notes TEXT, mock_webhook_id TEXT);
+    CREATE TABLE IF NOT EXISTS policy_versions(version TEXT PRIMARY KEY, applied_at TEXT, payload TEXT, summary TEXT);
+    CREATE TABLE IF NOT EXISTS tasks(task_id TEXT PRIMARY KEY, grievance_id TEXT, title TEXT,
+      owner_dept TEXT, depends_on TEXT DEFAULT '', deadline TEXT, status TEXT,
+      transfer_count INTEGER DEFAULT 0, transfer_history TEXT DEFAULT '[]', loop_blocked INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS evidence(ev_id TEXT PRIMARY KEY, grievance_id TEXT, created TEXT,
+      before_hash TEXT, after_hash TEXT, result_json TEXT);
+    CREATE TABLE IF NOT EXISTS idempotency_keys(client_key TEXT PRIMARY KEY, grievance_id TEXT, secret TEXT, created TEXT);
+    CREATE TABLE IF NOT EXISTS sim_state(key TEXT PRIMARY KEY, val TEXT);
     """)
     cols = {r[1] for r in db.execute("PRAGMA table_info(events)").fetchall()}
     if "policy_rule" not in cols:
         db.execute("ALTER TABLE events ADD COLUMN policy_rule TEXT DEFAULT ''")
+    # Restore simulated clock offset & live applied policy versions across restarts
+    row_clk = db.execute("SELECT val FROM sim_state WHERE key='offset_hours'").fetchone()
+    if row_clk:
+        _CLOCK_OFFSET_HOURS = float(row_clk[0])
+    for pv in db.execute("SELECT version, payload FROM policy_versions ORDER BY rowid ASC"):
+        pdata = json.loads(pv["payload"])
+        POLICY_VERSION = pv["version"]
+        for cid, patch in (pdata.get("category_changes") or {}).items():
+            if cid in cats:
+                for fk, fv in patch.items():
+                    cats[cid][fk] = str(fv) if fk in ("sensitive", "identity_hiding", "auto_resolution_allowed", "sla_days") else fv
+        for cid, fields in (pdata.get("schema_additions") or {}).items():
+            cur = SCHEMA_ADDITIONS.setdefault(cid, [])
+            existing = {f["name"] for f in cur}
+            for f in fields:
+                if f["name"] not in existing:
+                    cur.append(f)
+                    existing.add(f["name"])
 db.close()
 model = Engine(cats, list(history.values()))
 towns = deps[next(iter(deps))]["jurisdiction_mapping"].split(": ")[1].split("; ")
@@ -86,6 +116,7 @@ def log(db, x, tool, why, actor=AI, policy_rule=""):
     model_used = (
         x.get("llm_model") or "Concept-30 / rules v1" if actor == AI else "Human"
     )
+    safe_why = ext.redact_pii(why)
     db.execute(
         "INSERT INTO events(ref,timestamp,actor,model,confidence,tool,reasoning,policy_rule) VALUES(?,?,?,?,?,?,?,?)",
         (
@@ -95,7 +126,7 @@ def log(db, x, tool, why, actor=AI, policy_rule=""):
             model_used,
             x["confidence"] if actor == AI else None,
             tool,
-            why,
+            safe_why,
             rule if actor == AI else "HUMAN_ACTION",
         ),
     )
@@ -156,21 +187,87 @@ def dispatch(db, x, msg, actor=AI, hook=True):
     save(db, x)
 
 
+def escalate_case(db, x, trigger_key, reason_text, actor=AI):
+    """Idempotent one-level escalation (Duty Officer -> Supervisor -> Senior Officer -> Human Intervention)."""
+    processed = x.setdefault("processed_triggers", [])
+    if trigger_key in processed:
+        return False
+    processed.append(trigger_key)
+    cur_lvl = int(x.get("esc_level", 0))
+    nxt_lvl = min(len(ext.ESC_LEVELS) - 1, cur_lvl + 1)
+    owner_name, next_hours = ext.ESC_LEVELS[nxt_lvl]
+    prev_due = x.get("due", "")
+    hist = x.setdefault("esc_history", [])
+    stamp = now().isoformat(timespec="seconds")
+    hist.append(
+        dict(
+            time=stamp,
+            from_level=ext.ESC_LEVELS[cur_lvl][0],
+            to_level=owner_name,
+            trigger=trigger_key,
+            reason=reason_text,
+            previous_due=prev_due,
+        )
+    )
+    x["esc_level"] = nxt_lvl
+    x["esc_owner"] = owner_name
+    x["alert"] = (
+        "Human intervention required" if nxt_lvl >= 3 else f"Escalated · {owner_name}"
+    )
+    if next_hours > 0:
+        x["due"] = (now() + timedelta(hours=next_hours)).isoformat()
+    if nxt_lvl >= 3:
+        x["manual"] = True
+    log(
+        db,
+        x,
+        "Escalation · ladder",
+        f"{ext.ESC_LEVELS[cur_lvl][0]} → {owner_name} • {reason_text} (trigger={trigger_key})",
+        actor,
+        "ESCALATION_LADDER_V1",
+    )
+    dispatch(
+        db,
+        x,
+        f"Escalated to {owner_name} • {reason_text}",
+        actor,
+    )
+    return True
+
+
 def monitor(db, x):
     if x["status"] in ("Closed", "Resolved"):
         return
     remaining = (datetime.fromisoformat(x["due"]) - now()).total_seconds() / 3600
-    alert = (
-        "Overdue"
-        if remaining <= 0
-        else (
-            "Due soon"
-            if remaining <= x["sla"] * 6
-            else (
-                "Repeat reports"
-                if len(x["matches"]) >= 2
-                else "High delay risk" if x["risk"] >= 45 else ""
+    if remaining <= 0:
+        lvl = int(x.get("esc_level", 0))
+        if lvl < len(ext.ESC_LEVELS) - 1:
+            escalate_case(
+                db,
+                x,
+                f"sla_miss_L{lvl}_{x.get('due', '')[:16]}",
+                f"Missed deadline ({ext.ESC_LEVELS[lvl][0]})",
             )
+        elif x.get("alert") != "Human intervention required":
+            x["alert"] = "Human intervention required"
+            x["manual"] = True
+            log(
+                db,
+                x,
+                "Supervisor · escalate",
+                "Senior Officer deadline missed • flagged for human intervention",
+                AI,
+                "HUMAN_INTERVENTION_REQUIRED",
+            )
+            dispatch(db, x, "Human intervention required • Senior deadline missed")
+        return
+    alert = (
+        "Due soon"
+        if remaining <= x["sla"] * 6
+        else (
+            "Repeat reports"
+            if len(x["matches"]) >= 2
+            else "High delay risk" if x["risk"] >= 45 else ""
         )
     )
     if alert and x["alert"] != alert:
@@ -198,7 +295,20 @@ def analyse(db, p, ref):
     check(4 <= len(text) <= 1500, "Describe the issue in 4–1500 characters.")
     k = p.get("category", "")
     check(not k or k in cats)
+    injection_hits = ext.scan_injection(text)
     x = model.assess(text, k)
+    x["injection_flags"] = injection_hits
+    x["id"] = ref
+    if injection_hits:
+        x["manual"] = True
+        log(
+            db,
+            x,
+            "Security · injection blocked",
+            "; ".join(h["label"] for h in injection_hits) + " • treated as untrusted text; permissions unchanged",
+            AI,
+            "PROMPT_INJECTION_BLOCKED",
+        )
     llm_note = None
     if not k and not x["protected"] and x["confidence"] < 80 and llm.configured():
         llm_note = llm.classify(text, cats, towns)
@@ -264,6 +374,19 @@ def analyse(db, p, ref):
 
 def submit(db, p):
     check(p.get("confirmed") is True, "Review and confirm first.")
+    # Ext 05: Idempotent submission so offline retries never create duplicate tickets
+    client_key = str(p.get("client_request_id", "")).strip()[:80]
+    if client_key:
+        prev = db.execute(
+            "SELECT grievance_id, secret FROM idempotency_keys WHERE client_key=?",
+            (client_key,),
+        ).fetchone()
+        if prev:
+            return dict(
+                id=prev["grievance_id"],
+                secret=prev["secret"],
+                deduplicated_retry=True,
+            )
     x = analyse(db, p, "NV-" + secrets.token_hex(4).upper())
     check(x["town"] and p.get("category"), "Select a taluka and category.")
     created = now()
@@ -285,6 +408,19 @@ def submit(db, p):
         x["llm_summary"] = llm_summary
     if llm_model and not x.get("llm_model"):
         x["llm_model"] = llm_model
+    extra_fields = p.get("extra_fields") or {}
+    if not isinstance(extra_fields, dict):
+        extra_fields = {}
+    extra_fields = {
+        str(k)[:40]: str(v).strip()[:200]
+        for k, v in extra_fields.items()
+        if str(v).strip()
+    }
+    schema_missing = [
+        f["name"]
+        for f in SCHEMA_ADDITIONS.get(x["category"], [])
+        if f.get("required") and not extra_fields.get(f["name"])
+    ]
     x.update(
         created=created.isoformat(),
         due=(created + timedelta(days=x["sla"])).isoformat(),
@@ -293,13 +429,28 @@ def submit(db, p):
         alert="",
         updates=[],
         resolution="",
+        policy_version=POLICY_VERSION,
+        extra_fields=extra_fields,
+        missing_fields=schema_missing,
+        esc_level=0,
+        esc_owner=ext.ESC_LEVELS[0][0],
+        esc_history=[],
+        processed_triggers=[],
+        reminders_sent=0,
         status="Human review" if x["manual"] or matches else "Assigned",
         description=(
-            "Withheld • confidential review" if x["protected"] else p["text"].strip()
+            "Withheld • confidential review"
+            if x["protected"]
+            else ext.redact_pii(p["text"].strip())
         ),
     )
     secret = secrets.token_hex(6).upper()
     db.execute("INSERT INTO tickets VALUES(?,?,?)", (x["id"], secret, json.dumps(x)))
+    if client_key:
+        db.execute(
+            "INSERT INTO idempotency_keys(client_key,grievance_id,secret,created) VALUES(?,?,?,?)",
+            (client_key, x["id"], secret, created.isoformat(timespec="seconds")),
+        )
     log(db, x, "Submit", "Draft confirmed", "CITIZEN")
     log(
         db,
@@ -354,6 +505,13 @@ def change(db, x, p, officer):
         x["status"] = "Closed" if a == "Confirm" else "Reopened"
         if a == "Dispute":
             x["manual"] = True
+            escalate_case(
+                db,
+                x,
+                f"dispute_{len(x.get('updates', []))}",
+                "Citizen disputed proposed resolution",
+                "CITIZEN",
+            )
         actor = "CITIZEN"
     else:
         check(officer, "Officer access required.")
@@ -362,8 +520,24 @@ def change(db, x, p, officer):
         if a == "Start":
             x["status"] = "In progress"
         elif a == "Escalate":
-            x["alert"] = "Officer escalation"
+            escalate_case(
+                db,
+                x,
+                f"manual_esc_{len(x.get('esc_history', []))}",
+                "Officer requested escalation",
+                OFF,
+            )
         elif a == "Resolve":
+            # Ext 03: Grievance must stay open until all linked required tasks are complete
+            pending_tasks = db.execute(
+                "SELECT task_id, title FROM tasks WHERE grievance_id=? AND status!='Completed'",
+                (x["id"],),
+            ).fetchall()
+            check(
+                not pending_tasks,
+                "Complete all linked department tasks first: "
+                + ", ".join(r["task_id"] for r in pending_tasks),
+            )
             note = p.get("note", "").strip()
             check(5 <= len(note) <= 400, "Enter a resolution note.")
             x.update(resolution=note, status="Resolved")
@@ -427,7 +601,167 @@ def compute_stats(db):
     )
 
 
+def apply_policy_update(db, payload):
+    """Ext 01: Atomically validate and apply live policy/schema update (idempotent by version)."""
+    global POLICY_VERSION
+    version = ext.validate_policy_update(payload, cats, deps)
+    existing = db.execute(
+        "SELECT version, applied_at, summary FROM policy_versions WHERE version=?",
+        (version,),
+    ).fetchone()
+    if existing:
+        return dict(
+            ok=True,
+            version=version,
+            idempotent_skip=True,
+            message=f"Policy {version} was already applied — no duplicate work order created.",
+            applied_at=existing["applied_at"],
+            summary=existing["summary"],
+        )
+    changes = payload.get("category_changes") or {}
+    schema_add = payload.get("schema_additions") or {}
+    for cid, patch in changes.items():
+        for fk, fv in patch.items():
+            cats[cid][fk] = (
+                str(fv)
+                if fk in ("sensitive", "identity_hiding", "auto_resolution_allowed", "sla_days")
+                else fv
+            )
+    for cid, fields in schema_add.items():
+        cur = SCHEMA_ADDITIONS.setdefault(cid, [])
+        seen = {f["name"] for f in cur}
+        for f in fields:
+            if f["name"] not in seen:
+                cur.append(f)
+                seen.add(f["name"])
+    POLICY_VERSION = version
+    stamp = now().isoformat(timespec="seconds")
+    updated_cases = []
+    for x in allcases(db):
+        if x["status"] in ("Closed", "Resolved"):
+            continue
+        cid = x["category"]
+        if cid in changes or cid in schema_add:
+            c = cats[cid]
+            x["dept"] = c["responsible_department_id"]
+            x["assignee"] = c["default_assignee"]
+            x["sla"] = int(c["sla_days"])
+            # Recalculate deadline from ORIGINAL submission date!
+            x["due"] = (datetime.fromisoformat(x["created"]) + timedelta(days=x["sla"])).isoformat()
+            x["policy_version"] = version
+            extra = x.setdefault("extra_fields", {})
+            missing = [
+                f["name"]
+                for f in SCHEMA_ADDITIONS.get(cid, [])
+                if f.get("required") and not extra.get(f["name"])
+            ]
+            x["missing_fields"] = missing
+            save(db, x)
+            log(
+                db,
+                x,
+                "Policy · live update",
+                f"{version} applied • dept={x['dept']} • SLA={x['sla']}d from original date • missing={missing or 'none'}",
+                OFF,
+                f"LIVE_POLICY_{version}",
+            )
+            dispatch(
+                db,
+                x,
+                f"Policy {version}: dept {deps[x['dept']]['department_name']}, SLA {x['sla']}d"
+                + (f", please provide: {', '.join(missing)}" if missing else ""),
+                OFF,
+                False,
+            )
+            updated_cases.append(x["id"])
+    summary = (
+        f"Updated {list(changes.keys()) or 'none'}; schema {list(schema_add.keys()) or 'none'}; "
+        f"{len(updated_cases)} open case(s) migrated."
+    )
+    db.execute(
+        "INSERT INTO policy_versions(version,applied_at,payload,summary) VALUES(?,?,?,?)",
+        (version, stamp, json.dumps(payload), summary),
+    )
+    return dict(
+        ok=True,
+        version=version,
+        idempotent_skip=False,
+        updated_cases=updated_cases,
+        summary=summary,
+        applied_at=stamp,
+    )
+
+
+def list_tasks(db, gid=""):
+    if gid:
+        rows = db.execute(
+            "SELECT * FROM tasks WHERE grievance_id=? ORDER BY rowid ASC", (gid,)
+        ).fetchall()
+    else:
+        rows = db.execute("SELECT * FROM tasks ORDER BY rowid DESC LIMIT 200").fetchall()
+    status_by_id = {
+        r["task_id"]: r["status"]
+        for r in db.execute("SELECT task_id, status FROM tasks").fetchall()
+    }
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["transfer_history"] = json.loads(d["transfer_history"] or "[]")
+        dep_id = d["depends_on"]
+        d["blocked"] = bool(dep_id and status_by_id.get(dep_id) != "Completed")
+        d["readiness"] = (
+            "Completed"
+            if d["status"] == "Completed"
+            else ("Loop blocked · Senior Officer" if d["loop_blocked"] else ("Blocked by " + dep_id if d["blocked"] else "Ready"))
+        )
+        out.append(d)
+    return out
+
+
+def list_evidence(db, gid=""):
+    if gid:
+        rows = db.execute(
+            "SELECT * FROM evidence WHERE grievance_id=? ORDER BY rowid DESC", (gid,)
+        ).fetchall()
+    else:
+        rows = db.execute("SELECT * FROM evidence ORDER BY rowid DESC LIMIT 100").fetchall()
+    return [
+        dict(
+            ev_id=r["ev_id"],
+            grievance_id=r["grievance_id"],
+            created=r["created"],
+            before_hash=r["before_hash"],
+            after_hash=r["after_hash"],
+            **json.loads(r["result_json"]),
+        )
+        for r in rows
+    ]
+
+
+def run_silent_reminders(db, remind_after_hours=24):
+    """Ext 05: Send reminders to silent citizens; NEVER auto-close on silence."""
+    reminded = []
+    flagged = []
+    for x in allcases(db):
+        if x["status"] != "Resolved":
+            continue
+        age_hours = (now() - datetime.fromisoformat(x["created"])).total_seconds() / 3600
+        if age_hours >= remind_after_hours or remind_after_hours == 0:
+            x["reminders_sent"] = int(x.get("reminders_sent", 0)) + 1
+            msg = f"Reminder #{x['reminders_sent']}: Please confirm or dispute the proposed resolution for {x['id']}. Silence is NOT treated as agreement."
+            log(db, x, "Reminder · silent citizen", msg, AI, "SILENCE_NOT_CONSENT")
+            dispatch(db, x, msg, AI, False)
+            reminded.append(x["id"])
+            if x.get("priority") in ("HIGH", "CRITICAL") and x["reminders_sent"] >= 1:
+                x["alert"] = "Awaiting citizen reply (urgent)"
+                x["manual"] = True
+                flagged.append(x["id"])
+                save(db, x)
+    return dict(ok=True, reminded=reminded, flagged_urgent=flagged)
+
+
 def api(db, path, p, pin):
+    global _CLOCK_OFFSET_HOURS
     officer = secrets.compare_digest(pin.encode(), PIN.encode()) and bool(PIN)
     if path == "config":
         return dict(
@@ -438,6 +772,10 @@ def api(db, path, p, pin):
             count=len(history),
             llm_enabled=llm.configured(),
             llm_model=llm.model_name() if llm.configured() else "local-only",
+            policy_version=POLICY_VERSION,
+            schema_additions=SCHEMA_ADDITIONS,
+            clock_offset_hours=_CLOCK_OFFSET_HOURS,
+            simulated_now=now().isoformat(timespec="seconds"),
         )
     if path == "draft":
         x = analyse(db, p, "D-" + secrets.token_hex(4))
@@ -446,6 +784,10 @@ def api(db, path, p, pin):
             missing.append("taluka")
         if x["confidence"] == 0 or (not p.get("category") and x["confidence"] < 70):
             missing.append("category")
+        extra_in = p.get("extra_fields") or {}
+        for f in SCHEMA_ADDITIONS.get(x["category"], []):
+            if f.get("required") and not str(extra_in.get(f["name"], "")).strip():
+                missing.append(f["name"])
         out = {
             k: x[k]
             for k in (
@@ -468,6 +810,9 @@ def api(db, path, p, pin):
         }
         out["evidence"] = x["evidence"]
         out["missing"] = missing
+        out["injection_flags"] = x.get("injection_flags", [])
+        out["extra_schema"] = SCHEMA_ADDITIONS.get(x["category"], [])
+        out["policy_version"] = POLICY_VERSION
         out["llm_model"] = x.get("llm_model", "")
         out["llm_summary"] = x.get("llm_summary", "")
         out["policy_flags"] = dict(
@@ -478,6 +823,192 @@ def api(db, path, p, pin):
         return out
     if path == "grievances":
         return submit(db, p)
+    if path == "grievances/supplement":
+        r = db.execute("SELECT * FROM tickets WHERE id=?", (p.get("id"),)).fetchone()
+        check(
+            r and (officer or secrets.compare_digest(r["secret"].encode(), p.get("secret", "").encode())),
+            "Check the reference and private code.",
+        )
+        x = json.loads(r["data"])
+        supplied = p.get("extra_fields") or {}
+        extra = x.setdefault("extra_fields", {})
+        for k, v in supplied.items():
+            if str(v).strip():
+                extra[str(k)[:40]] = str(v).strip()[:200]
+        x["missing_fields"] = [
+            f["name"]
+            for f in SCHEMA_ADDITIONS.get(x["category"], [])
+            if f.get("required") and not extra.get(f["name"])
+        ]
+        log(db, x, "Supplement · citizen info", f"Added fields: {list(supplied.keys())}", "CITIZEN")
+        dispatch(db, x, "Citizen supplied requested details", "CITIZEN", False)
+        return {"ok": True, "missing_fields": x["missing_fields"], "extra_fields": extra}
+    if path == "policy":
+        check(officer, "Incorrect officer PIN.")
+        applied = [
+            dict(r) for r in db.execute("SELECT version, applied_at, summary FROM policy_versions ORDER BY rowid ASC")
+        ]
+        return dict(
+            current_version=POLICY_VERSION,
+            schema_additions=SCHEMA_ADDITIONS,
+            applied=applied,
+            presets=ext.PRESET_UPDATES,
+        )
+    if path == "policy/apply":
+        check(officer, "Incorrect officer PIN.")
+        preset = p.get("preset")
+        if preset:
+            check(preset in ext.PRESET_UPDATES, "Unknown preset.")
+            payload = ext.PRESET_UPDATES[preset]
+        else:
+            payload = p.get("payload", p)
+        return apply_policy_update(db, payload)
+    if path == "hotspots":
+        check(officer, "Incorrect officer PIN.")
+        return ext.analyze_hotspots(list(history.values()), allcases(db), cats)
+    if path == "tasks":
+        check(officer, "Incorrect officer PIN.")
+        if p.get("preset") == "burst_pipe" and p.get("grievance_id"):
+            gid = p["grievance_id"]
+            r = db.execute("SELECT data FROM tickets WHERE id=?", (gid,)).fetchone()
+            check(r is not None, "Grievance not found.")
+            due_base = now()
+            t1 = "TSK-" + secrets.token_hex(3).upper()
+            t2 = "TSK-" + secrets.token_hex(3).upper()
+            t3 = "TSK-" + secrets.token_hex(3).upper()
+            items = [
+                (t1, gid, "Repair burst water pipeline", "D003", "", (due_base + timedelta(days=2)).isoformat(), "Open"),
+                (t2, gid, "Inspect damaged streetlight (parallel)", "D005", "", (due_base + timedelta(days=2)).isoformat(), "Open"),
+                (t3, gid, "Restore road surface (after pipe fix)", "D001", t1, (due_base + timedelta(days=4)).isoformat(), "Open"),
+            ]
+            db.executemany(
+                "INSERT INTO tasks(task_id,grievance_id,title,owner_dept,depends_on,deadline,status) VALUES(?,?,?,?,?,?,?)",
+                items,
+            )
+            x = json.loads(r[0])
+            log(db, x, "Tasks · dependency chain", f"Created {t1} (Water), {t2} (Power parallel), {t3} (Road blocked by {t1})", OFF, "TASK_DEPENDENCY_GRAPH")
+            return {"ok": True, "tasks": list_tasks(db, gid)}
+        if p.get("grievance_id") and p.get("title"):
+            gid = p["grievance_id"]
+            r = db.execute("SELECT data FROM tickets WHERE id=?", (gid,)).fetchone()
+            check(r is not None, "Grievance not found.")
+            dept = p.get("owner_dept") or "D001"
+            check(dept in deps, "Invalid owner_dept.")
+            tid = "TSK-" + secrets.token_hex(3).upper()
+            dep_on = str(p.get("depends_on", "")).strip()
+            dl = (now() + timedelta(days=max(1, int(p.get("sla_days") or 2)))).isoformat()
+            db.execute(
+                "INSERT INTO tasks(task_id,grievance_id,title,owner_dept,depends_on,deadline,status) VALUES(?,?,?,?,?,?,?)",
+                (tid, gid, str(p["title"]).strip()[:140], dept, dep_on, dl, "Open"),
+            )
+            x = json.loads(r[0])
+            log(db, x, "Task · create", f"{tid} • {p['title']} • dept={dept} • depends_on={dep_on or 'none'}", OFF, "TASK_DEPENDENCY_GRAPH")
+            return {"ok": True, "task_id": tid, "tasks": list_tasks(db, gid)}
+        return list_tasks(db, p.get("grievance_id", ""))
+    if path == "tasks/action":
+        check(officer, "Incorrect officer PIN.")
+        tid = p.get("task_id", "")
+        row = db.execute("SELECT * FROM tasks WHERE task_id=?", (tid,)).fetchone()
+        check(row is not None, "Task not found.")
+        t = dict(row)
+        t["transfer_history"] = json.loads(t["transfer_history"] or "[]")
+        x = json.loads(db.execute("SELECT data FROM tickets WHERE id=?", (t["grievance_id"],)).fetchone()[0])
+        act_name = p.get("action")
+        if act_name in ("Start", "Complete"):
+            if t["depends_on"]:
+                dep_row = db.execute("SELECT status FROM tasks WHERE task_id=?", (t["depends_on"],)).fetchone()
+                check(dep_row and dep_row["status"] == "Completed", f"Blocked until {t['depends_on']} is completed.")
+            new_st = "In progress" if act_name == "Start" else "Completed"
+            db.execute("UPDATE tasks SET status=? WHERE task_id=?", (new_st, tid))
+            log(db, x, f"Task · {act_name.lower()}", f"{tid} → {new_st}", OFF, "TASK_DEPENDENCY_GRAPH")
+            return {"ok": True, "status": new_st}
+        if act_name == "Transfer":
+            target = p.get("to_dept", "")
+            check(target in deps, "Invalid target department.")
+            check(target != t["owner_dept"], "Already owned by this department.")
+            visited = {h["from_dept"] for h in t["transfer_history"]} | {h["to_dept"] for h in t["transfer_history"]}
+            stamp = now().isoformat(timespec="seconds")
+            t["transfer_history"].append(dict(time=stamp, from_dept=t["owner_dept"], to_dept=target, reason=str(p.get("reason", ""))[:120]))
+            loop_hit = target in visited
+            new_count = int(t["transfer_count"]) + 1
+            if loop_hit:
+                db.execute(
+                    "UPDATE tasks SET owner_dept=?, status='Escalated', transfer_count=?, transfer_history=?, loop_blocked=1 WHERE task_id=?",
+                    (t["owner_dept"], new_count, json.dumps(t["transfer_history"]), tid),
+                )
+                escalate_case(db, x, f"loop_{tid}_{new_count}", f"Hand-off loop detected on {tid} ({t['owner_dept']} ↔ {target}) — stopped transfers; Senior Officer assigned", OFF)
+                return {"ok": True, "loop_blocked": True, "message": "Hand-off loop detected! Transfers stopped and escalated to Senior Officer."}
+            db.execute(
+                "UPDATE tasks SET owner_dept=?, transfer_count=?, transfer_history=? WHERE task_id=?",
+                (target, new_count, json.dumps(t["transfer_history"]), tid),
+            )
+            log(db, x, "Task · transfer", f"{tid}: {t['owner_dept']} → {target}", OFF, "TASK_TRANSFER")
+            return {"ok": True, "loop_blocked": False, "owner_dept": target}
+        raise ValueError("Unknown task action.")
+    if path == "evidence":
+        check(officer, "Incorrect officer PIN.")
+        if p.get("grievance_id") and (p.get("before_photo") or p.get("after_photo") or p.get("submit")):
+            gid = p["grievance_id"]
+            r = db.execute("SELECT data FROM tickets WHERE id=?", (gid,)).fetchone()
+            check(r is not None, "Grievance not found.")
+            x = json.loads(r[0])
+            existing = {}
+            for er in db.execute("SELECT grievance_id, before_hash, after_hash FROM evidence").fetchall():
+                if er["before_hash"]:
+                    existing[er["before_hash"]] = {"grievance_id": er["grievance_id"]}
+                if er["after_hash"]:
+                    existing[er["after_hash"]] = {"grievance_id": er["grievance_id"]}
+            res = ext.analyze_evidence(
+                x,
+                p.get("before_photo", ""),
+                p.get("after_photo", ""),
+                p.get("before_meta") or {},
+                p.get("after_meta") or {},
+                existing,
+            )
+            ev_id = "EV-" + secrets.token_hex(3).upper()
+            stamp = now().isoformat(timespec="seconds")
+            db.execute(
+                "INSERT INTO evidence(ev_id,grievance_id,created,before_hash,after_hash,result_json) VALUES(?,?,?,?,?,?)",
+                (ev_id, gid, stamp, res["before_hash"], res["after_hash"], json.dumps(res)),
+            )
+            if res["needs_human"]:
+                x["manual"] = True
+                x["alert"] = "Evidence review required"
+                save(db, x)
+            log(db, x, "Evidence · verify", f"{ev_id} • {res['verdict']}", AI, "ANTI_SPOOF_CHECK")
+            return dict(ev_id=ev_id, grievance_id=gid, created=stamp, **res)
+        return list_evidence(db, p.get("grievance_id", ""))
+    if path == "reminders/run":
+        check(officer, "Incorrect officer PIN.")
+        hrs = float(p.get("after_hours", 0))
+        return run_silent_reminders(db, hrs)
+    if path == "clock/advance":
+        check(officer, "Incorrect officer PIN.")
+        hrs = float(p.get("hours", 24))
+        check(0 < hrs <= 24 * 60, "Advance hours must be 1–1440.")
+        _CLOCK_OFFSET_HOURS += hrs
+        db.execute(
+            "INSERT INTO sim_state(key,val) VALUES('offset_hours',?) ON CONFLICT(key) DO UPDATE SET val=excluded.val",
+            (str(_CLOCK_OFFSET_HOURS),),
+        )
+        escalated = []
+        for x in allcases(db):
+            before = x.get("esc_level", 0)
+            monitor(db, x)
+            if x.get("esc_level", 0) != before or x.get("alert") == "Human intervention required":
+                escalated.append(dict(id=x["id"], level=x.get("esc_owner"), alert=x.get("alert")))
+        return dict(
+            ok=True,
+            clock_offset_hours=_CLOCK_OFFSET_HOURS,
+            simulated_now=now().isoformat(timespec="seconds"),
+            escalated=escalated,
+        )
+    if path == "clock/reset":
+        check(officer, "Incorrect officer PIN.")
+        _CLOCK_OFFSET_HOURS = 0.0
+        db.execute("DELETE FROM sim_state WHERE key='offset_hours'")
+        return dict(ok=True, clock_offset_hours=0.0, simulated_now=now().isoformat(timespec="seconds"))
     if path in ("queue", "audit", "outbox", "history", "work-orders", "stats"):
         check(officer, "Incorrect officer PIN.")
         if path == "queue":
@@ -534,7 +1065,7 @@ def api(db, path, p, pin):
     if path == "action":
         return change(db, x, p, officer)
     return {
-        k: x[k]
+        k: x.get(k)
         for k in (
             "id",
             "status",
@@ -544,6 +1075,14 @@ def api(db, path, p, pin):
             "resolution",
             "category",
             "town",
+            "policy_version",
+            "extra_fields",
+            "missing_fields",
+            "esc_level",
+            "esc_owner",
+            "esc_history",
+            "reminders_sent",
+            "alert",
         )
     }
 
@@ -609,6 +1148,33 @@ class Handler(BaseHTTPRequestHandler):
                 check(self.is_officer(), "Incorrect officer PIN.")
                 with connect() as db:
                     return self.reply(json.dumps(compute_stats(db)).encode())
+            if route == "/api/hotspots":
+                check(self.is_officer(), "Incorrect officer PIN.")
+                with connect() as db:
+                    return self.reply(
+                        json.dumps(
+                            ext.analyze_hotspots(list(history.values()), allcases(db), cats)
+                        ).encode()
+                    )
+            if route == "/api/policy":
+                check(self.is_officer(), "Incorrect officer PIN.")
+                with connect() as db:
+                    applied = [
+                        dict(r)
+                        for r in db.execute(
+                            "SELECT version, applied_at, summary FROM policy_versions ORDER BY rowid ASC"
+                        )
+                    ]
+                return self.reply(
+                    json.dumps(
+                        dict(
+                            current_version=POLICY_VERSION,
+                            schema_additions=SCHEMA_ADDITIONS,
+                            applied=applied,
+                            presets=ext.PRESET_UPDATES,
+                        )
+                    ).encode()
+                )
             return self.send_error(404)
         except ValueError as e:
             code = 401 if "PIN" in str(e) else 400
@@ -693,8 +1259,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             n = int(self.headers.get("Content-Length", 0))
+            max_body = 2_500_000 if self.path.startswith("/api/evidence") else 16000
             check(
-                0 < n <= 16000 and self.headers.get_content_type() == "application/json"
+                0 < n <= max_body and self.headers.get_content_type() == "application/json"
             )
             p = json.loads(self.rfile.read(n))
             with connect() as db:
